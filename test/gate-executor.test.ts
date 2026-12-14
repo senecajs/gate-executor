@@ -487,6 +487,42 @@ describe('gate-executor', () => {
     jest.runAllTimers()
   })
 
+  it('concurrent-out-of-order', function(done: any) {
+    jest.useFakeTimers()
+    var ge: any = GateExecutor({ timeout: 5000, interval: 111 })
+    var count = 2000
+    var callbacks: Array<() => void> = []
+    var completed = 0
+
+    for (var i = 0; i < count; ++i) {
+      ge.add({
+        fn: function(cb: any) {
+          callbacks.push(cb)
+          if (callbacks.length === count) {
+            for (var j = callbacks.length - 1; j >= 0; --j) {
+              completed++
+              callbacks[j]()
+            }
+          }
+        }
+      })
+    }
+
+    ge.start(function() {
+      var ges = ge.state().internal
+      expect(completed).toEqual(count)
+      expect(ge.isclear()).toEqual(true)
+      expect(ges.qlen).toEqual(0)
+      expect(ges.hlen).toEqual(0)
+      expect(ges.klen).toEqual(0)
+      expect(ges.tlen).toEqual(0)
+      expect(ges.hw_hst).toEqual(count)
+      expect(ges.hw_tmc).toEqual(count)
+      done()
+    })
+    jest.runAllTimers()
+  })
+
 })
 
 
