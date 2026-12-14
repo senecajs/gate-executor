@@ -41,20 +41,13 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
   self.id = ++instance_counter
   self.options = options
 
-  // Work queue.
+  // Work queue using a head index to avoid O(Q) Array.shift().
   let q: Work[] = []
+  let q_head = 0
 
-  // Work-in-progress set.
-  let progress: any = {
-    // Lookup work by id.
-    lookup: {},
-
-    // Work history - a list of work items in the order executed.
-    history: [],
-  }
-
-  // List of work items to check for timeouts.
-  let timeout_checklist: any[] = []
+  // Active (work-in-progress) set: preserves insertion order with O(1) add/delete,
+  // eliminating O(N^2) Array.filter() scans on completion.
+  let active = new Set<any>()
 
   // Internal state.
   let s: any = {
@@ -69,6 +62,9 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
     // When `false`, no processing happens, and the instance must be started by
     // calling the `start` method.
     running: false,
+
+    // Coalesces redundant setImmediate(processor) callbacks.
+    scheduled: false,
 
     // A function called when the work queue and work-in-progress set
     // are empty.  Set by calling the `clear` method. Will be called
@@ -90,7 +86,17 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
 
   }
 
+  function schedule_processor() {
+    if (!s.scheduled) {
+      s.scheduled = true
+      setImmediate(run_processor)
+    }
+  }
 
+  function run_processor() {
+    s.scheduled = false
+    processor()
+  }
 
   // Process the next work item.
   function processor() {
@@ -104,48 +110,45 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
       s.tm_in = setInterval(timeout_check, options.interval)
     }
 
-    // Process the next work item, returning `true` if there was one.
-    let next = false
-    do {
-      next = false
-      let work = null
+    // Process work items until none are left or a gate is reached.
+    while (!s.gate && q_head < q.length) {
+      let work: any = q[q_head]
+      q[q_head] = undefined as any
+      q_head++
 
-      // Remove next work item from the front of the work queue.
-      if (!s.gate) {
-        work = q.shift()
+      if (q_head === q.length) {
+        q.length = 0
+        q_head = 0
+      } else if (q_head > 1024 && q_head * 2 >= q.length) {
+        q = q.slice(q_head)
+        q_head = 0
       }
 
-      if (work) {
-        // Add work item to the work-in-progress set.
-        progress.lookup[work.id] = work
-        progress.history.push(work)
+      // Add work item to the active set.
+      active.add(work)
 
-        s.hw_hst =
-          progress.history.length > s.hw_hst ? progress.history.length : s.hw_hst
-
-        // If work item is a gate, set the state of the instance as
-        // gated.  This work item will need to complete before later
-        // work items in the queue can be processed.
-        s.gate = work.gate
-
-        // Call the work item function (which does the real work),
-        // passing a callback. This callback has no arguments
-        // (including no error!).  It is called only to indicate
-        // completion of the work item.  Work items must handle their
-        // own errors and results.
-        work.start = Date.now()
-        work.callback = make_work_fn_callback(work)
-
-        timeout_checklist.push(work)
-        s.hw_tmc =
-          timeout_checklist.length > s.hw_tmc ? timeout_checklist.length : s.hw_tmc
-
-        work.fn(work.callback)
-
-        next = true
+      if (active.size > s.hw_hst) {
+        s.hw_hst = active.size
       }
-    } while (next)
-    // Keep processing work items until none are left or a gate is reached.
+      if (active.size > s.hw_tmc) {
+        s.hw_tmc = active.size
+      }
+
+      // If work item is a gate, set the state of the instance as
+      // gated.  This work item will need to complete before later
+      // work items in the queue can be processed.
+      s.gate = work.gate
+
+      // Call the work item function (which does the real work),
+      // passing a callback. This callback has no arguments
+      // (including no error!).  It is called only to indicate
+      // completion of the work item.  Work items must handle their
+      // own errors and results.
+      work.start = Date.now()
+      work.callback = make_work_fn_callback(work)
+
+      work.fn(work.callback)
+    }
   }
 
   // Create the callback for the work function
@@ -156,22 +159,8 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
       }
 
       work.end = Date.now()
-
-      // Remove the work item from the work-in-progress set.  As
-      // work items may complete out of order, prune the history
-      // of all work items that are complete.Later complete work items
-      // will eventually be reached on another processing round.
-
       work.done = true
-      delete progress.lookup[work.id]
-
-      progress.history = progress.history.filter((workItem: any) => {
-        return !workItem.done
-      })
-
-      timeout_checklist = timeout_checklist.filter((workItem: any) => {
-        return !workItem.done
-      })
+      active.delete(work)
 
       // If the work item was a gate, it is now complete, and the
       // instance can be ungated, allowing later work items in the
@@ -182,7 +171,7 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
 
       // If work queue and work-in-progress set are empty, then
       // call the registered clear functions.
-      if (0 === q.length && 0 === progress.history.length) {
+      if (q_head === q.length && 0 === active.size) {
         clearInterval(s.tm_in)
         s.tm_in = null
 
@@ -195,10 +184,10 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
         if (s.clear) {
           s.clear()
         }
+      } else if (s.running && !s.gate && q_head < q.length) {
+        // Process remaining queued items on next tick to avoid lockups.
+        schedule_processor()
       }
-
-      // Process each work item on next tick to avoid lockups.
-      setImmediate(processor)
     }
   }
 
@@ -211,11 +200,8 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
   // happened, so it can continue processing.
   function timeout_check() {
     let now = Date.now()
-    let work = null
 
-    for (let i = 0; i < timeout_checklist.length; ++i) {
-      work = timeout_checklist[i]
-
+    for (let work of active) {
       if (!work.gate && !work.done && work.tm < now - work.start) {
         if (work.ontm) {
           work.ontm(work.tm, work.start, now)
@@ -263,7 +249,7 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
 
   // Returns `true` when there are no more work items to process.
   self.isclear = function() {
-    return 0 === q.length && 0 === progress.history.length
+    return q_head === q.length && 0 === active.size
   }
 
   // Add a work item. This is an object with fields:
@@ -296,7 +282,7 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
       // Work items are **not** processed in the current execution path!
       // This prevents lockup, and avoids false positives in unit tests.
       // Work items are assumed to be inherently asynchronous.
-      setImmediate(processor)
+      schedule_processor()
     }
 
     return self
@@ -333,15 +319,14 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
     let out: any = []
 
     // First list any in-progress work items.
-    for (let hI = 0; hI < progress.history.length; ++hI) {
-      let pe = progress.history[hI]
+    for (let pe of active) {
       if (!pe.done) {
         out.push({ s: 'a', ge: pe.ge, dn: pe.dn, id: pe.id })
       }
     }
 
     // Then list any waiting work items.
-    for (let qI = 0; qI < q.length; ++qI) {
+    for (let qI = q_head; qI < q.length; ++qI) {
       let qe = q[qI]
       if (qe.gate) {
         // Go down a level when there's a gate.
@@ -352,10 +337,10 @@ function GateExecutor(this: any, options: any, instance_counter: number) {
     }
 
     out.internal = {
-      qlen: q.length,
-      hlen: progress.history.length,
-      klen: Object.keys(progress.lookup).length,
-      tlen: timeout_check.length,
+      qlen: q.length - q_head,
+      hlen: active.size,
+      klen: active.size,
+      tlen: active.size,
       hw_hst: s.hw_hst,
       hw_tmc: s.hw_tmc,
     }
